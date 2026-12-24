@@ -1,0 +1,228 @@
+#include "session.hpp"
+
+#include "dns.hpp"
+#include "log.hpp"
+#include "paths.hpp"
+
+#include <cerrno>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr size_t kMaxCmdLine = 8192;
+constexpr int kRelayIdleTimeoutMs = 30000;
+
+bool send_all(int fd, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_all(int fd, const std::vector<uint8_t>& data) {
+    return send_all(fd, data.data(), data.size());
+}
+
+// Reads until NUL terminator or EOF, enforcing kMaxCmdLine.
+bool read_cmd_line(int fd, std::vector<uint8_t>& raw) {
+    raw.clear();
+    raw.reserve(128);
+    while (raw.size() < kMaxCmdLine) {
+        uint8_t c;
+        ssize_t n = recv(fd, &c, 1, 0);
+        if (n == 0) return !raw.empty();  // EOF
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (c == 0) return true;
+        raw.push_back(c);
+    }
+    LOG_WARN("[client] command line too long (max %zu)", kMaxCmdLine);
+    return false;
+}
+
+std::vector<std::string> split_whitespace(const std::string& s) {
+    std::vector<std::string> tokens;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size()) break;
+        size_t start = i;
+        while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        tokens.push_back(s.substr(start, i - start));
+    }
+    return tokens;
+}
+
+bool parse_int(const std::string& s, long long& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+bool parse_all_ints(const std::vector<std::string>& tokens, size_t first, size_t count) {
+    for (size_t i = first; i < first + count && i < tokens.size(); ++i) {
+        long long v = 0;
+        if (!parse_int(tokens[i], v)) return false;
+    }
+    return true;
+}
+
+// Poll-based bidirectional relay between client and netd.
+void relay(int client_fd, int netd_fd) {
+    bool client_eof = false;
+    for (;;) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int client_idx = -1;
+        if (!client_eof) {
+            client_idx = static_cast<int>(nfds);
+            fds[nfds++] = {client_fd, POLLIN, 0};
+        }
+        int netd_idx = static_cast<int>(nfds);
+        fds[nfds++] = {netd_fd, POLLIN, 0};
+
+        int pr = poll(fds, nfds, kRelayIdleTimeoutMs);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (pr == 0) return;  // idle timeout
+
+        uint8_t buf[8192];
+
+        if (client_idx >= 0 && (fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                if (!send_all(netd_fd, buf, static_cast<size_t>(n))) return;
+            } else if (n == 0) {
+                client_eof = true;
+                shutdown(netd_fd, SHUT_WR);
+            } else if (errno != EINTR) {
+                return;
+            }
+        }
+
+        if (fds[netd_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = recv(netd_fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                if (!send_all(client_fd, buf, static_cast<size_t>(n))) return;
+            } else if (n == 0) {
+                shutdown(client_fd, SHUT_WR);
+                return;
+            } else if (errno != EINTR) {
+                return;
+            }
+        }
+    }
+}
+
+void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
+    int netd_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (netd_fd < 0) {
+        LOG_ERROR("[netd] socket failed: %s", std::strerror(errno));
+        return;
+    }
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, paths::kRealSocket, sizeof(addr.sun_path) - 1);
+
+    int rc;
+    do {
+        rc = connect(netd_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        LOG_ERROR("[netd] connect %s failed: %s", paths::kRealSocket, std::strerror(errno));
+        close(netd_fd);
+        return;
+    }
+
+    std::vector<uint8_t> outbound = raw_cmd;
+    outbound.push_back(0);
+    if (!send_all(netd_fd, outbound)) {
+        LOG_WARN("[netd] send failed: %s", std::strerror(errno));
+        close(netd_fd);
+        return;
+    }
+
+    relay(client_fd, netd_fd);
+    close(netd_fd);
+}
+
+}  // namespace
+
+void handle_client(int client_fd, const RuleSet& rules) {
+    std::vector<uint8_t> raw;
+    if (!read_cmd_line(client_fd, raw)) return;
+
+    std::string cmd(raw.begin(), raw.end());
+    std::vector<std::string> tokens = split_whitespace(cmd);
+    std::string cmd_name = tokens.empty() ? std::string() : to_lower_ascii(tokens[0]);
+
+    bool has_host = false;
+    bool is_resnsend = false;
+    std::string hostname;
+    std::vector<uint8_t> raw_dns_query;
+
+    if (cmd_name == "getaddrinfo") {
+        // getaddrinfo <hostname> <servname> <flags> <family> <socktype> <protocol> <netid>
+        if (tokens.size() == 8 && parse_all_ints(tokens, 3, 5)) {
+            hostname = (tokens[1] == "^") ? std::string() : tokens[1];
+            has_host = true;
+        }
+    } else if (cmd_name == "gethostbyname") {
+        // gethostbyname <netid> <hostname> [af]
+        if (tokens.size() >= 3) {
+            hostname = tokens[2];
+            has_host = true;
+        }
+    } else if (cmd_name == "resnsend") {
+        // resnsend <netid> <flags> <base64-dns-query>
+        if (tokens.size() >= 4) {
+            auto decoded = dnsproto::base64_decode(tokens[3]);
+            if (decoded) {
+                auto qname = dnsproto::parse_query_name(*decoded);
+                if (qname) {
+                    hostname = *qname;
+                    raw_dns_query = std::move(*decoded);
+                    has_host = true;
+                    is_resnsend = true;
+                }
+            }
+        }
+    }
+
+    if (has_host && rules.is_blocked(hostname)) {
+        std::vector<uint8_t> reply = is_resnsend
+            ? dnsproto::build_raw_block_reply(raw_dns_query)
+            : dnsproto::build_addrinfo_failed();
+        if (send_all(client_fd, reply)) {
+            LOG_INFO("[BLOCKED] %s (%s)", hostname.c_str(), cmd_name.c_str());
+        }
+        return;
+    }
+
+    forward_to_netd(client_fd, raw);
+}
