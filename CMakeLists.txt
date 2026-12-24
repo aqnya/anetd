@@ -50,15 +50,15 @@ add_test(NAME test_core COMMAND test_core)
 add_custom_target(module
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_BINARY_DIR}/module-stage
     COMMAND ${CMAKE_COMMAND} -E rm -f ${CMAKE_BINARY_DIR}/anetd-module.zip
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/module-stage/system/bin
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/module-stage
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/module/module.prop ${CMAKE_BINARY_DIR}/module-stage/module.prop
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/module/customize.sh ${CMAKE_BINARY_DIR}/module-stage/customize.sh
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/module/post-fs-data.sh ${CMAKE_BINARY_DIR}/module-stage/post-fs-data.sh
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/module/uninstall.sh ${CMAKE_BINARY_DIR}/module-stage/uninstall.sh
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/module/rules ${CMAKE_BINARY_DIR}/module-stage/rules
-    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:anetd> ${CMAKE_BINARY_DIR}/module-stage/system/bin/anetd
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:anetd> ${CMAKE_BINARY_DIR}/module-stage/anetd
     COMMAND chmod 0755
-            ${CMAKE_BINARY_DIR}/module-stage/system/bin/anetd
+            ${CMAKE_BINARY_DIR}/module-stage/anetd
             ${CMAKE_BINARY_DIR}/module-stage/customize.sh
             ${CMAKE_BINARY_DIR}/module-stage/post-fs-data.sh
             ${CMAKE_BINARY_DIR}/module-stage/uninstall.sh
