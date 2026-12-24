@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      NDK_VERSION: 27.2.12479018
+      NDK_VERSION: 30.0.16248370
     steps:
       - uses: actions/checkout@v7
 
