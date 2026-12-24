@@ -5,6 +5,7 @@
 #include "paths.hpp"
 
 extern std::atomic<ino_t> g_proxy_inode;
+extern void trigger_rehijack();
 
 #include <cerrno>
 #include <cctype>
@@ -162,18 +163,19 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
 
     if (!try_connect(paths::kRealSocket)) {
         LOG_WARN("[netd] connect %s failed: %s", paths::kRealSocket, std::strerror(errno));
-        // If the system recreated /dev/socket/dnsproxyd (e.g. netd restart on
-        // network switch), our renamed upstream is dead; fall back to the live
-        // socket, as long as it is not our own listener (avoid self-connect).
-        struct stat st{};
-        bool is_ours = (stat(paths::kProxySocket, &st) == 0 &&
-                        st.st_ino == g_proxy_inode.load());
-        if (!is_ours && try_connect(paths::kProxySocket)) {
-            LOG_INFO("[netd] fell back to %s", paths::kProxySocket);
-        } else {
-            LOG_ERROR("[netd] no usable upstream socket");
-            close(netd_fd);
-            return;
+        trigger_rehijack();
+        // Retry after re-hijack.
+        if (!try_connect(paths::kRealSocket)) {
+            struct stat st{};
+            bool is_ours = (stat(paths::kProxySocket, &st) == 0 &&
+                            st.st_ino == g_proxy_inode.load());
+            if (!is_ours && try_connect(paths::kProxySocket)) {
+                LOG_INFO("[netd] fell back to %s", paths::kProxySocket);
+            } else {
+                LOG_ERROR("[netd] no usable upstream socket");
+                close(netd_fd);
+                return;
+            }
         }
     }
 

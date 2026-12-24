@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
@@ -235,6 +236,35 @@ int hijack_socket() {
 
 }  // namespace
 
+static std::mutex g_rehijack_mu;
+
+void trigger_rehijack() {
+    std::lock_guard<std::mutex> lk(g_rehijack_mu);
+    auto upstream_alive = []() {
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, paths::kRealSocket, sizeof(addr.sun_path) - 1);
+        bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+        close(fd);
+        return ok;
+    };
+    if (upstream_alive()) return;  // nothing to do
+    LOG_WARN("[rehijack] upstream dead, re-hijacking");
+    int old = g_listen_fd.exchange(-1);
+    if (old >= 0) close(old);
+    unlink(paths::kRealSocket);
+    int fd = hijack_socket();
+    if (fd >= 0) {
+        g_listen_fd.store(fd);
+        struct stat st{};
+        if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
+    } else {
+        LOG_ERROR("[rehijack] failed");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string rules_path = paths::kDefaultRules;
     bool standalone = false;
@@ -291,43 +321,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_listen_fd.store(listen_fd);
-
-    // Self-heal: if the system recreates /dev/socket/dnsproxyd (e.g. on
-    // network switch) or the upstream socket dies, re-hijack automatically.
-    std::thread([]() {
-        auto upstream_alive = []() {
-            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            if (fd < 0) return false;
-            struct sockaddr_un addr{};
-            addr.sun_family = AF_UNIX;
-            std::strncpy(addr.sun_path, paths::kRealSocket, sizeof(addr.sun_path) - 1);
-            bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
-            close(fd);
-            return ok;
-        };
-        for (;;) {
-            sleep(3);
-            bool need = false;
-            struct stat st{};
-            if (stat(paths::kProxySocket, &st) != 0) need = true;
-            else if (g_proxy_inode.load() != 0 && st.st_ino != g_proxy_inode.load()) need = true;
-            else if (!upstream_alive()) need = true;
-            if (!need) continue;
-            LOG_WARN("[watchdog] stale socket/upstream detected, re-hijacking");
-            int old = g_listen_fd.exchange(-1);
-            if (old >= 0) close(old);
-            // Drop a dead upstream socket so hijack_socket can recreate it.
-            if (!upstream_alive()) unlink(paths::kRealSocket);
-            int fd = hijack_socket();
-            if (fd >= 0) {
-                g_listen_fd.store(fd);
-                struct stat st2{};
-                if (fstat(fd, &st2) == 0) g_proxy_inode.store(st2.st_ino);
-            } else {
-                LOG_ERROR("[watchdog] re-hijack failed");
-            }
-        }
-    }).detach();
 
     for (;;) {
         int lfd = g_listen_fd.load();
