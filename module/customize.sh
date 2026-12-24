@@ -11,7 +11,7 @@ case "$arch" in
 esac
 
 if [ -x "$MODPATH/anetd" ]; then
-	set_perm "$MODPATH/anetd" 0 0 0755 u:object_r:system_file:s0
+	set_perm "$MODPATH/anetd" 0 0 0755
 fi
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
