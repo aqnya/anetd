@@ -19,6 +19,8 @@
 #include <thread>
 #include <unistd.h>
 
+std::atomic<ino_t> g_proxy_inode{0};
+
 namespace {
 
 constexpr int kAidInet = 3003;
@@ -28,6 +30,7 @@ const char kProxySocketC[] = "/dev/socket/dnsproxyd";
 const char kRealSocketC[] = "/dev/socket/dnsproxyd_real";
 const char kPidFileC[] = "/data/adb/anetd/anetd.pid";
 volatile sig_atomic_t g_socket_renamed = 0;
+std::atomic<int> g_listen_fd{-1};
 
 void on_terminate(int) {
     if (g_socket_renamed) {
@@ -224,6 +227,8 @@ int hijack_socket() {
         return -1;
     }
 
+    struct stat st{};
+    if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
     LOG_INFO("listening on %s -> %s", paths::kProxySocket, paths::kRealSocket);
     return fd;
 }
@@ -285,9 +290,49 @@ int main(int argc, char** argv) {
         unlink(paths::kPidFile);
         return 1;
     }
+    g_listen_fd.store(listen_fd);
+
+    // Self-heal: if the system recreates /dev/socket/dnsproxyd (e.g. on
+    // network switch) or the upstream socket dies, re-hijack automatically.
+    std::thread([]() {
+        auto upstream_alive = []() {
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) return false;
+            struct sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::strncpy(addr.sun_path, paths::kRealSocket, sizeof(addr.sun_path) - 1);
+            bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+            close(fd);
+            return ok;
+        };
+        for (;;) {
+            sleep(3);
+            bool need = false;
+            struct stat st{};
+            if (stat(paths::kProxySocket, &st) != 0) need = true;
+            else if (g_proxy_inode.load() != 0 && st.st_ino != g_proxy_inode.load()) need = true;
+            else if (!upstream_alive()) need = true;
+            if (!need) continue;
+            LOG_WARN("[watchdog] stale socket/upstream detected, re-hijacking");
+            int old = g_listen_fd.exchange(-1);
+            if (old >= 0) close(old);
+            // Drop a dead upstream socket so hijack_socket can recreate it.
+            if (!upstream_alive()) unlink(paths::kRealSocket);
+            int fd = hijack_socket();
+            if (fd >= 0) {
+                g_listen_fd.store(fd);
+                struct stat st2{};
+                if (fstat(fd, &st2) == 0) g_proxy_inode.store(st2.st_ino);
+            } else {
+                LOG_ERROR("[watchdog] re-hijack failed");
+            }
+        }
+    }).detach();
 
     for (;;) {
-        int client_fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        int lfd = g_listen_fd.load();
+        if (lfd < 0) { sleep(1); continue; }
+        int client_fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
         if (client_fd < 0) {
             if (errno == EINTR) continue;
             LOG_ERROR("accept failed: %s", std::strerror(errno));
