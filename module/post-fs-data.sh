@@ -9,4 +9,5 @@ if [ ! -d "$DATA/rules" ] && [ -d "$MODDIR/rules" ]; then
 	cp -a "$MODDIR/rules" "$DATA/rules"
 fi
 
+chmod +x "$BIN" 2>/dev/null
 "$BIN" -r "$DATA/rules" -s >>"$DATA/log/boot.log" 2>&1
