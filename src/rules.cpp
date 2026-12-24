@@ -33,10 +33,19 @@ static std::string trim(const std::string& s) {
     return s.substr(begin, end - begin);
 }
 
-std::string normalize_hostname(const std::string& hostname) {
-    std::string h = trim(hostname);
-    h = to_lower_ascii(h);
-    while (!h.empty() && h.back() == '.') h.pop_back();
+std::string normalize_hostname(std::string_view hostname) {
+    size_t begin = 0;
+    while (begin < hostname.size() && std::isspace(static_cast<unsigned char>(hostname[begin]))) ++begin;
+    size_t end = hostname.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(hostname[end - 1]))) --end;
+    while (end > begin && hostname[end - 1] == '.') --end;
+    std::string h;
+    h.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+        char c = hostname[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        h.push_back(c);
+    }
     return h;
 }
 
@@ -85,10 +94,29 @@ static bool contains_suffix(const std::vector<std::string>& rules, std::string_v
     return false;
 }
 
-bool RuleSet::is_blocked(const std::string& hostname) const {
+bool RuleSet::is_blocked(std::string_view hostname) const {
     if (block.empty()) return false;
-    std::string host = normalize_hostname(hostname);
-    if (host.empty()) return false;
+    size_t begin = 0;
+    while (begin < hostname.size() && std::isspace(static_cast<unsigned char>(hostname[begin]))) ++begin;
+    size_t end = hostname.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(hostname[end - 1]))) --end;
+    while (end > begin && hostname[end - 1] == '.') --end;
+    if (begin >= end) return false;
+
+    char buf[256];
+    std::string heap;
+    size_t len = end - begin;
+    char* out = buf;
+    if (len > sizeof(buf)) {
+        heap.assign(hostname.data() + begin, len);
+        out = &heap[0];
+    }
+    for (size_t i = 0; i < len; ++i) {
+        char c = hostname[begin + i];
+        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    std::string_view host(out, len);
+
     // Check block first: most queries are not blocked, so this avoids the allow scan.
     if (!contains_suffix(block, host)) return false;
     if (allow.empty()) return true;

@@ -13,7 +13,7 @@ struct RuleSet {
 
     // Returns true when the hostname is covered by a block rule and not by an
     // allow (exception) rule.
-    bool is_blocked(const std::string& hostname) const;
+    bool is_blocked(std::string_view hostname) const;
 
     size_t block_count() const { return block.size(); }
     size_t allow_count() const { return allow.size(); }
@@ -34,7 +34,7 @@ private:
 };
 
 std::string to_lower_ascii(std::string s);
-std::string normalize_hostname(const std::string& hostname);
+std::string normalize_hostname(std::string_view hostname);
 
 // Parses an Adblock `||domain^` / `@@||domain^` rule; ignores everything else.
 std::optional<std::string> extract_domain_from_rule(const std::string& rule);

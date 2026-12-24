@@ -70,30 +70,45 @@ bool read_cmd_line(int fd, std::vector<uint8_t>& raw) {
     return false;
 }
 
-std::vector<std::string> split_whitespace(const std::string& s) {
-    std::vector<std::string> tokens;
+static inline bool ieq(char a, char b) {
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    return a == b;
+}
+static bool ieq_sv(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) if (!ieq(a[i], b[i])) return false;
+    return true;
+}
+
+std::vector<std::string_view> split_whitespace(std::string_view s) {
+    std::vector<std::string_view> tokens;
     size_t i = 0;
     while (i < s.size()) {
         while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
         if (i >= s.size()) break;
         size_t start = i;
         while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-        tokens.push_back(s.substr(start, i - start));
+        tokens.emplace_back(s.data() + start, i - start);
     }
     return tokens;
 }
 
-bool parse_int(const std::string& s, long long& out) {
+bool parse_int(std::string_view s, long long& out) {
     if (s.empty()) return false;
+    char buf[32];
+    if (s.size() >= sizeof(buf)) return false;
+    memcpy(buf, s.data(), s.size());
+    buf[s.size()] = 0;
     errno = 0;
     char* end = nullptr;
-    long long v = std::strtoll(s.c_str(), &end, 10);
-    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+    long long v = std::strtoll(buf, &end, 10);
+    if (errno != 0 || end == buf || *end != '\0') return false;
     out = v;
     return true;
 }
 
-bool parse_all_ints(const std::vector<std::string>& tokens, size_t first, size_t count) {
+bool parse_all_ints(const std::vector<std::string_view>& tokens, size_t first, size_t count) {
     for (size_t i = first; i < first + count && i < tokens.size(); ++i) {
         long long v = 0;
         if (!parse_int(tokens[i], v)) return false;
@@ -186,9 +201,13 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
         }
     }
 
-    std::vector<uint8_t> outbound = raw_cmd;
-    outbound.push_back(0);
-    if (!send_all(netd_fd, outbound)) {
+    if (!send_all(netd_fd, raw_cmd.data(), raw_cmd.size())) {
+        LOG_WARN("[netd] send failed: %s", std::strerror(errno));
+        close(netd_fd);
+        return;
+    }
+    const uint8_t nul = 0;
+    if (!send_all(netd_fd, &nul, 1)) {
         LOG_WARN("[netd] send failed: %s", std::strerror(errno));
         close(netd_fd);
         return;
@@ -204,31 +223,31 @@ void handle_client(int client_fd, const RuleSet& rules) {
     std::vector<uint8_t> raw;
     if (!read_cmd_line(client_fd, raw)) return;
 
-    std::string cmd(raw.begin(), raw.end());
-    std::vector<std::string> tokens = split_whitespace(cmd);
-    std::string cmd_name = tokens.empty() ? std::string() : to_lower_ascii(tokens[0]);
+    std::string_view cmd(raw.empty() ? "" : reinterpret_cast<const char*>(raw.data()), raw.size());
+    std::vector<std::string_view> tokens = split_whitespace(cmd);
+    std::string_view cmd_name = tokens.empty() ? std::string_view() : tokens[0];
 
     bool has_host = false;
     bool is_resnsend = false;
     std::string hostname;
     std::vector<uint8_t> raw_dns_query;
 
-    if (cmd_name == "getaddrinfo") {
+    if (ieq_sv(cmd_name, "getaddrinfo")) {
         // getaddrinfo <hostname> <servname> <flags> <family> <socktype> <protocol> <netid>
         if (tokens.size() == 8 && parse_all_ints(tokens, 3, 5)) {
-            hostname = (tokens[1] == "^") ? std::string() : tokens[1];
+            hostname = (tokens[1] == "^") ? std::string() : std::string(tokens[1]);
             has_host = true;
         }
-    } else if (cmd_name == "gethostbyname") {
+    } else if (ieq_sv(cmd_name, "gethostbyname")) {
         // gethostbyname <netid> <hostname> [af]
         if (tokens.size() >= 3) {
-            hostname = tokens[2];
+            hostname = std::string(tokens[2]);
             has_host = true;
         }
-    } else if (cmd_name == "resnsend") {
+    } else if (ieq_sv(cmd_name, "resnsend")) {
         // resnsend <netid> <flags> <base64-dns-query>
         if (tokens.size() >= 4) {
-            auto decoded = dnsproto::base64_decode(tokens[3]);
+            auto decoded = dnsproto::base64_decode(std::string(tokens[3]));
             if (decoded) {
                 auto qname = dnsproto::parse_query_name(*decoded);
                 if (qname) {
@@ -246,7 +265,7 @@ void handle_client(int client_fd, const RuleSet& rules) {
             ? dnsproto::build_raw_block_reply(raw_dns_query)
             : dnsproto::build_addrinfo_failed();
         if (send_all(client_fd, reply)) {
-            LOG_INFO("[BLOCKED] %s (%s)", hostname.c_str(), cmd_name.c_str());
+            LOG_INFO("[BLOCKED] %s (%.*s)", hostname.c_str(), (int)cmd_name.size(), cmd_name.data());
         }
         return;
     }
