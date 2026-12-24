@@ -265,7 +265,7 @@ void handle_client(int client_fd, const RuleSet& rules) {
             ? dnsproto::build_raw_block_reply(raw_dns_query)
             : dnsproto::build_addrinfo_failed();
         if (send_all(client_fd, reply)) {
-            LOG_INFO("[BLOCKED] %s (%.*s)", hostname.c_str(), (int)cmd_name.size(), cmd_name.data());
+            LOG_DEBUG("[BLOCKED] %s (%.*s)", hostname.c_str(), (int)cmd_name.size(), cmd_name.data());
         }
         return;
     }
