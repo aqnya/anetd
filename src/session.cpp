@@ -48,16 +48,23 @@ bool send_all(int fd, const std::vector<uint8_t>& data) {
 bool read_cmd_line(int fd, std::vector<uint8_t>& raw) {
     raw.clear();
     raw.reserve(128);
+    char buf[512];
     while (raw.size() < kMaxCmdLine) {
-        uint8_t c;
-        ssize_t n = recv(fd, &c, 1, 0);
+        size_t want = std::min(sizeof(buf), kMaxCmdLine - raw.size());
+        ssize_t n = recv(fd, buf, want, 0);
         if (n == 0) return !raw.empty();  // EOF
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
-        if (c == 0) return true;
-        raw.push_back(c);
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == 0) return true;
+            raw.push_back(static_cast<uint8_t>(buf[i]));
+            if (raw.size() >= kMaxCmdLine) {
+                LOG_WARN("[client] command line too long (max %zu)", kMaxCmdLine);
+                return false;
+            }
+        }
     }
     LOG_WARN("[client] command line too long (max %zu)", kMaxCmdLine);
     return false;

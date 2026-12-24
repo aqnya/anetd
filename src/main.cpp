@@ -16,7 +16,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <condition_variable>
 #include <mutex>
+#include <queue>
 #include <thread>
 #include <unistd.h>
 
@@ -322,6 +324,29 @@ int main(int argc, char** argv) {
     }
     g_listen_fd.store(listen_fd);
 
+    // Small fixed thread pool avoids per-query thread creation overhead.
+    std::mutex qmu;
+    std::condition_variable qcv;
+    std::queue<int> q;
+    bool stop_pool = false;
+    auto worker = [&]() {
+        for (;;) {
+            int cfd;
+            {
+                std::unique_lock<std::mutex> lk(qmu);
+                qcv.wait(lk, [&] { return stop_pool || !q.empty(); });
+                if (stop_pool && q.empty()) return;
+                cfd = q.front();
+                q.pop();
+            }
+            auto rules = store->get();
+            handle_client(cfd, *rules);
+            close(cfd);
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) workers.emplace_back(worker);
+
     for (;;) {
         int lfd = g_listen_fd.load();
         if (lfd < 0) { sleep(1); continue; }
@@ -332,15 +357,11 @@ int main(int argc, char** argv) {
             usleep(10 * 1000);
             continue;
         }
-        auto rules = store->get();
-        try {
-            std::thread([client_fd, rules]() {
-                handle_client(client_fd, *rules);
-                close(client_fd);
-            }).detach();
-        } catch (...) {
-            close(client_fd);
+        {
+            std::lock_guard<std::mutex> lk(qmu);
+            q.push(client_fd);
         }
+        qcv.notify_one();
     }
     return 0;
 }
