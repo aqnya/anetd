@@ -27,6 +27,8 @@ constexpr size_t kMaxCmdLine = 8192;
 constexpr int kReadCmdTimeoutMs = 5000;
 // Long enough for slow multi-server DNS lookups; bounds leaked workers.
 constexpr int kRelayIdleTimeoutMs = 120000;
+// Once netd has replied, a stuck client should not pin a worker for 2 minutes.
+constexpr int kRelayPostResponseTimeoutMs = 2000;
 
 bool send_all(int fd, const uint8_t* data, size_t len) {
     size_t sent = 0;
@@ -138,6 +140,7 @@ bool parse_all_ints(const std::vector<std::string_view>& tokens, size_t first, s
 // Poll-based bidirectional relay between client and netd.
 void relay(int client_fd, int netd_fd) {
     bool client_eof = false;
+    bool netd_sent_data = false;
     LOG_DEBUG("[relay] start client_fd=%d netd_fd=%d", client_fd, netd_fd);
     for (;;) {
         struct pollfd fds[2];
@@ -150,7 +153,8 @@ void relay(int client_fd, int netd_fd) {
         int netd_idx = static_cast<int>(nfds);
         fds[nfds++] = {netd_fd, POLLIN, 0};
 
-        int pr = poll(fds, nfds, kRelayIdleTimeoutMs);
+        int timeout = netd_sent_data ? kRelayPostResponseTimeoutMs : kRelayIdleTimeoutMs;
+        int pr = poll(fds, nfds, timeout);
         if (pr < 0) {
             if (errno == EINTR) continue;
             LOG_DEBUG("[relay] poll failed client_fd=%d netd_fd=%d: %s",
@@ -158,8 +162,14 @@ void relay(int client_fd, int netd_fd) {
             return;
         }
         if (pr == 0) {
-            LOG_DEBUG("[relay] idle timeout after %d ms client_fd=%d netd_fd=%d",
-                      kRelayIdleTimeoutMs, client_fd, netd_fd);
+            if (netd_sent_data) {
+                LOG_DEBUG("[relay] post-response timeout after %d ms client_fd=%d netd_fd=%d",
+                          kRelayPostResponseTimeoutMs, client_fd, netd_fd);
+                shutdown(client_fd, SHUT_WR);
+            } else {
+                LOG_DEBUG("[relay] idle timeout after %d ms client_fd=%d netd_fd=%d",
+                          kRelayIdleTimeoutMs, client_fd, netd_fd);
+            }
             return;
         }
 
@@ -187,6 +197,7 @@ void relay(int client_fd, int netd_fd) {
             ssize_t n = recv(netd_fd, buf, sizeof(buf), 0);
             if (n > 0) {
                 LOG_DEBUG("[relay] netd->client %zd bytes", n);
+                netd_sent_data = true;
                 if (!send_all(client_fd, buf, static_cast<size_t>(n))) {
                     LOG_DEBUG("[relay] send to client failed: %s", std::strerror(errno));
                     return;
