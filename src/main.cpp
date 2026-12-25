@@ -278,10 +278,16 @@ int install_proxy_listener(ino_t& out_ino) {
     ino_t new_ino = 0;
     if (!create_listener(tmp, new_fd, new_ino)) return -1;
 
-    bool proxy_alive = socket_alive(paths::kProxySocket);
-    LOG_DEBUG("[hijack] install: foreign proxy alive=%d", proxy_alive ? 1 : 0);
+    bool proxy_exists = access(paths::kProxySocket, F_OK) == 0;
+    bool proxy_alive = proxy_exists && socket_alive(paths::kProxySocket);
+    bool real_alive = socket_alive(paths::kRealSocket);
+    LOG_DEBUG("[hijack] install: proxy_exists=%d proxy_alive=%d real_alive=%d",
+              proxy_exists ? 1 : 0, proxy_alive ? 1 : 0, real_alive ? 1 : 0);
 
-    if (proxy_alive) {
+    // Preserve any existing proxy-path socket as upstream unless we already
+    // have a definitely-live upstream. This avoids discarding init/netd's
+    // socket when its listener is not accepting yet (e.g. early boot).
+    if (proxy_exists && (proxy_alive || !real_alive)) {
         if (!rename_exchange(tmp, paths::kProxySocket)) {
             LOG_ERROR("[hijack] renameat2 exchange %s <-> %s failed: %s",
                       tmp.c_str(), paths::kProxySocket, std::strerror(errno));
@@ -289,7 +295,7 @@ int install_proxy_listener(ino_t& out_ino) {
             unlink(tmp.c_str());
             return -1;
         }
-        // tmp now points to the live netd socket; move it upstream.
+        // tmp now points to the foreign netd socket; move it upstream.
         if (rename(tmp.c_str(), paths::kRealSocket) == 0) {
             LOG_DEBUG("[hijack] exchanged listener and moved %s -> %s",
                       paths::kProxySocket, paths::kRealSocket);
@@ -303,12 +309,8 @@ int install_proxy_listener(ino_t& out_ino) {
         return -1;
     }
 
-    // No live netd socket at the proxy path: keep a live existing upstream,
-    // drop a stale/dead real path, and atomically replace the proxy path.
-    if (access(paths::kRealSocket, F_OK) == 0 && !socket_alive(paths::kRealSocket)) {
-        unlink(paths::kRealSocket);
-        LOG_DEBUG("[hijack] removed stale upstream path %s", paths::kRealSocket);
-    }
+    // An existing live upstream is already at kRealSocket; just replace the
+    // proxy path atomically with our listener.
     if (rename(tmp.c_str(), paths::kProxySocket) != 0) {
         LOG_ERROR("[hijack] rename %s -> %s failed: %s", tmp.c_str(),
                   paths::kProxySocket, std::strerror(errno));
@@ -363,9 +365,10 @@ void trigger_rehijack() {
     if (proxy_ours && upstream_ok) return;  // healthy
     if (proxy_ours) {
         // Keep our listener bound while netd restarts; the socket-path watcher
-        // re-hijacks as soon as netd recreates the proxy path.
+        // re-hijacks as soon as netd recreates the proxy path. Do not unlink
+        // kRealSocket: connect probes can fail transiently while netd is still
+        // starting, and a stale path is replaced atomically on the next swap.
         LOG_WARN("[rehijack] upstream dead, waiting for netd socket");
-        if (access(paths::kRealSocket, F_OK) == 0) unlink(paths::kRealSocket);
         return;
     }
 
