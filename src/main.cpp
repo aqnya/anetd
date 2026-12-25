@@ -357,8 +357,8 @@ static void start_socket_watcher() {
         alignas(struct inotify_event) char buf[4096];
         for (;;) {
             ssize_t n = read(ifd, buf, sizeof(buf));
-            if (n < 0) {
-                if (errno == EINTR) continue;
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
                 break;
             }
             bool relevant = false;

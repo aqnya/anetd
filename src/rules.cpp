@@ -307,9 +307,9 @@ void start_rules_watcher(const std::string& path_spec, RuleStore* store) {
         alignas(struct inotify_event) char buf[4096];
         for (;;) {
             ssize_t n = read(ifd, buf, sizeof(buf));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                LOG_ERROR("[rules] inotify read failed: %s", std::strerror(errno));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) LOG_ERROR("[rules] inotify read failed: %s", std::strerror(errno));
                 break;
             }
             LOG_DEBUG("[rules] inotify event (%zd bytes), reloading after debounce", n);
