@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -29,7 +30,8 @@ std::atomic<int> g_wake_write_fd{-1};
 namespace {
 
 constexpr int kAidInet = 3003;
-constexpr int kWorkerCount = 16;
+constexpr int kWorkerCount = 4;
+constexpr const char* kSocketDir = "/dev/socket";
 
 // Async-signal-safe copies used by the cleanup handler.
 const char kProxySocketC[] = "/dev/socket/dnsproxyd";
@@ -105,6 +107,7 @@ void daemonize() {
     if (pid < 0) _exit(1);
     if (pid > 0) _exit(0);
 
+    LOG_DEBUG("daemonized pid=%d", static_cast<int>(getpid()));
     umask(0);
     if (chdir("/") != 0) { /* not fatal */ }
 
@@ -147,6 +150,7 @@ int acquire_lock() {
         close(fd);
         return -1;
     }
+    LOG_DEBUG("acquired lock %s (fd=%d)", paths::kLockFile, fd);
     return fd;  // held for process lifetime
 }
 
@@ -186,12 +190,14 @@ int hijack_socket() {
         // The lock guarantees no live instance exists, so any proxy path is stale.
         unlink(paths::kProxySocket);
         LOG_INFO("using existing %s", paths::kRealSocket);
+        LOG_DEBUG("[hijack] unlinked stale proxy path %s", paths::kProxySocket);
     } else {
         if (rename(paths::kProxySocket, paths::kRealSocket) != 0) {
             LOG_ERROR("failed to rename %s -> %s: %s", paths::kProxySocket,
                       paths::kRealSocket, std::strerror(errno));
             return -1;
         }
+        LOG_DEBUG("[hijack] renamed %s -> %s", paths::kProxySocket, paths::kRealSocket);
     }
     // The original netd socket now lives at kRealSocket; always restore it on exit.
     g_socket_renamed = 1;
@@ -223,6 +229,8 @@ int hijack_socket() {
     if (setxattr(paths::kProxySocket, "security.selinux", secontext,
                  std::strlen(secontext), 0) != 0) {
         LOG_WARN("setxattr security.selinux failed: %s", std::strerror(errno));
+    } else {
+        LOG_DEBUG("[hijack] set selinux context %s on %s", secontext, paths::kProxySocket);
     }
 
     if (listen(fd, 128) != 0) {
@@ -239,6 +247,7 @@ int hijack_socket() {
     struct stat st{};
     if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
     LOG_INFO("listening on %s -> %s", paths::kProxySocket, paths::kRealSocket);
+    LOG_DEBUG("[hijack] listen fd=%d inode=%llu", fd, static_cast<unsigned long long>(st.st_ino));
     return fd;
 }
 
@@ -250,36 +259,135 @@ void wake_accept_loop() {
     (void)ignored;
 }
 
+bool socket_alive(const char* path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    close(fd);
+    return ok;
+}
+
+bool proxy_path_is_ours() {
+    struct stat st{};
+    ino_t ino = g_proxy_inode.load();
+    return ino != 0 && stat(paths::kProxySocket, &st) == 0 && st.st_ino == ino;
+}
+
 }  // namespace
 
 static std::mutex g_rehijack_mu;
 
 void trigger_rehijack() {
     std::lock_guard<std::mutex> lk(g_rehijack_mu);
-    auto upstream_alive = []() {
-        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return false;
-        struct sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        std::strncpy(addr.sun_path, paths::kRealSocket, sizeof(addr.sun_path) - 1);
-        bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
-        close(fd);
-        return ok;
-    };
-    if (upstream_alive()) return;  // nothing to do
-    LOG_WARN("[rehijack] upstream dead, re-hijacking");
+    bool proxy_ours = proxy_path_is_ours();
+    bool upstream_ok = socket_alive(paths::kRealSocket);
+    LOG_DEBUG("[rehijack] check proxy_ours=%d upstream_ok=%d",
+              proxy_ours ? 1 : 0, upstream_ok ? 1 : 0);
+
+    if (proxy_ours && upstream_ok) return;  // healthy
+    if (proxy_ours) {
+        // Keep our listener bound while netd restarts; the socket-path watcher
+        // re-hijacks as soon as netd recreates the proxy path.
+        LOG_WARN("[rehijack] upstream dead, waiting for netd socket");
+        if (access(paths::kRealSocket, F_OK) == 0) unlink(paths::kRealSocket);
+        return;
+    }
+
+    LOG_WARN("[rehijack] proxy socket changed, re-hijacking");
     int old = g_listen_fd.exchange(-1);
     if (old >= 0) close(old);
-    unlink(paths::kRealSocket);
+    LOG_DEBUG("[rehijack] closed old listen fd=%d", old);
+
+    bool foreign_alive = socket_alive(paths::kProxySocket);
+    LOG_DEBUG("[rehijack] foreign proxy socket alive=%d", foreign_alive ? 1 : 0);
+    if (foreign_alive) {
+        // A fresh netd socket appeared at the proxy path: move it upstream.
+        if (rename(paths::kProxySocket, paths::kRealSocket) == 0) {
+            upstream_ok = true;
+            LOG_DEBUG("[rehijack] moved new netd socket %s -> %s",
+                      paths::kProxySocket, paths::kRealSocket);
+        } else {
+            LOG_WARN("[rehijack] rename new netd socket failed: %s", std::strerror(errno));
+        }
+    } else {
+        struct stat st{};
+        if (stat(paths::kProxySocket, &st) == 0) {
+            unlink(paths::kProxySocket);
+            LOG_DEBUG("[rehijack] removed stale proxy path %s", paths::kProxySocket);
+        }
+    }
+    if (!upstream_ok) {
+        unlink(paths::kRealSocket);
+        LOG_DEBUG("[rehijack] removed stale upstream path %s", paths::kRealSocket);
+    }
+
     int fd = hijack_socket();
     if (fd >= 0) {
         g_listen_fd.store(fd);
         struct stat st{};
         if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
+        LOG_DEBUG("[rehijack] new listen fd=%d inode=%llu",
+                  fd, static_cast<unsigned long long>(st.st_ino));
     } else {
         LOG_ERROR("[rehijack] failed");
     }
     wake_accept_loop();
+}
+
+static void start_socket_watcher() {
+    int ifd = inotify_init1(IN_CLOEXEC);
+    if (ifd < 0) {
+        LOG_WARN("[watch] inotify_init failed: %s; socket self-heal disabled",
+                 std::strerror(errno));
+        return;
+    }
+    const uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM |
+                          IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    if (inotify_add_watch(ifd, kSocketDir, mask) < 0) {
+        LOG_WARN("[watch] failed to watch %s: %s; socket self-heal disabled",
+                 kSocketDir, std::strerror(errno));
+        close(ifd);
+        return;
+    }
+
+    std::thread([ifd]() {
+        alignas(struct inotify_event) char buf[4096];
+        for (;;) {
+            ssize_t n = read(ifd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            bool relevant = false;
+            for (ssize_t off = 0; off + static_cast<ssize_t>(sizeof(struct inotify_event)) <= n;) {
+                auto* ev = reinterpret_cast<struct inotify_event*>(buf + off);
+                if (ev->len > 0 &&
+                    (std::strcmp(ev->name, "dnsproxyd") == 0 ||
+                     std::strcmp(ev->name, "dnsproxyd_real") == 0)) {
+                    relevant = true;
+                    LOG_DEBUG("[watch] event mask=0x%x name=%s", ev->mask, ev->name);
+                }
+                off += static_cast<ssize_t>(sizeof(struct inotify_event)) + ev->len;
+            }
+            if (!relevant) continue;
+
+            // Coalesce bursts and ignore events caused by our own bind/rename.
+            usleep(20 * 1000);
+            struct pollfd pfd { ifd, POLLIN, 0 };
+            while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                n = read(ifd, buf, sizeof(buf));
+                if (n <= 0) break;
+            }
+            bool ours = proxy_path_is_ours();
+            LOG_DEBUG("[watch] after coalesce proxy_is_ours=%d", ours ? 1 : 0);
+            if (!ours) trigger_rehijack();
+        }
+        close(ifd);
+    }).detach();
+    LOG_INFO("[watch] socket path watcher active on %s", kSocketDir);
 }
 
 int main(int argc, char** argv) {
@@ -327,6 +435,11 @@ int main(int argc, char** argv) {
 
     LOG_INFO("anetd (C++) starting, pid=%d, rules=%s", static_cast<int>(getpid()),
              rules_path.c_str());
+#ifndef NDEBUG
+    LOG_DEBUG("debug build: NDEBUG is not set");
+#else
+    LOG_DEBUG("release build: NDEBUG is set");
+#endif
 
     auto store = std::make_shared<RuleStore>(load_rules(rules_path));
     start_rules_watcher(rules_path, store.get());
@@ -355,12 +468,14 @@ int main(int argc, char** argv) {
                 q.pop();
             }
             auto rules = store->get();
+            LOG_DEBUG("[worker] handling client_fd=%d", cfd);
             handle_client(cfd, *rules);
             close(cfd);
         }
     };
     std::vector<std::thread> workers;
     for (int i = 0; i < kWorkerCount; ++i) workers.emplace_back(worker);
+    LOG_DEBUG("[pool] started %d worker threads", kWorkerCount);
 
     int wake_fds[2] = {-1, -1};
     if (pipe2(wake_fds, O_CLOEXEC | O_NONBLOCK) != 0) {
@@ -368,12 +483,15 @@ int main(int argc, char** argv) {
         wake_fds[0] = wake_fds[1] = -1;
     } else {
         g_wake_write_fd.store(wake_fds[1]);
+        LOG_DEBUG("[accept] wake pipe rd=%d wr=%d", wake_fds[0], wake_fds[1]);
     }
 
     auto drain_wake = [&]() {
         char buf[64];
         while (read(wake_fds[0], buf, sizeof(buf)) > 0) {}
     };
+
+    start_socket_watcher();
 
     for (;;) {
         int lfd = g_listen_fd.load();
@@ -400,12 +518,15 @@ int main(int argc, char** argv) {
             continue;
         }
         if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
+            LOG_DEBUG("[accept] woken by listener change");
             drain_wake();
             continue;
         }
         if (lfd_idx < 0 || pr == 0) continue;
         if (!(pfds[lfd_idx].revents & POLLIN)) {
             if (pfds[lfd_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                LOG_DEBUG("[accept] stale listen fd=%d revents=0x%x",
+                          lfd, pfds[lfd_idx].revents);
                 usleep(10 * 1000);  // stale listener; reload on next loop
             }
             continue;
@@ -417,16 +538,22 @@ int main(int argc, char** argv) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK ||
                 errno == ECONNABORTED) {
+                LOG_DEBUG("[accept] listen fd=%d swapped/invalid: %s",
+                          lfd, std::strerror(errno));
                 continue;  // listener swapped; reload g_listen_fd
             }
             LOG_ERROR("accept failed: %s", std::strerror(errno));
             usleep(10 * 1000);
             continue;
         }
+        size_t qdepth = 0;
         {
             std::lock_guard<std::mutex> lk(qmu);
             q.push(client_fd);
+            qdepth = q.size();
         }
+        LOG_DEBUG("[accept] client_fd=%d queued depth=%zu", client_fd, qdepth);
+        (void)qdepth;
         qcv.notify_one();
     }
     return 0;

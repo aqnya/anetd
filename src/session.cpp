@@ -57,12 +57,23 @@ bool read_cmd_line(int fd, std::vector<uint8_t>& raw) {
         do {
             pr = poll(&pfd, 1, kReadCmdTimeoutMs);
         } while (pr < 0 && errno == EINTR);
-        if (pr <= 0) return false;  // timeout or poll error
+        if (pr == 0) {
+            LOG_DEBUG("[client] fd=%d read timeout after %d ms", fd, kReadCmdTimeoutMs);
+            return false;
+        }
+        if (pr < 0) {
+            LOG_DEBUG("[client] fd=%d poll failed: %s", fd, std::strerror(errno));
+            return false;
+        }
         size_t want = std::min(sizeof(buf), kMaxCmdLine - raw.size());
         ssize_t n = recv(fd, buf, want, 0);
-        if (n == 0) return !raw.empty();  // EOF
+        if (n == 0) {
+            LOG_DEBUG("[client] fd=%d EOF after %zu bytes", fd, raw.size());
+            return !raw.empty();  // EOF
+        }
         if (n < 0) {
             if (errno == EINTR) continue;
+            LOG_DEBUG("[client] fd=%d recv failed: %s", fd, std::strerror(errno));
             return false;
         }
         for (ssize_t i = 0; i < n; ++i) {
@@ -127,6 +138,7 @@ bool parse_all_ints(const std::vector<std::string_view>& tokens, size_t first, s
 // Poll-based bidirectional relay between client and netd.
 void relay(int client_fd, int netd_fd) {
     bool client_eof = false;
+    LOG_DEBUG("[relay] start client_fd=%d netd_fd=%d", client_fd, netd_fd);
     for (;;) {
         struct pollfd fds[2];
         nfds_t nfds = 0;
@@ -141,20 +153,32 @@ void relay(int client_fd, int netd_fd) {
         int pr = poll(fds, nfds, kRelayIdleTimeoutMs);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            LOG_DEBUG("[relay] poll failed client_fd=%d netd_fd=%d: %s",
+                      client_fd, netd_fd, std::strerror(errno));
             return;
         }
-        if (pr == 0) return;  // idle timeout
+        if (pr == 0) {
+            LOG_DEBUG("[relay] idle timeout after %d ms client_fd=%d netd_fd=%d",
+                      kRelayIdleTimeoutMs, client_fd, netd_fd);
+            return;
+        }
 
         uint8_t buf[8192];
 
         if (client_idx >= 0 && (fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
             if (n > 0) {
-                if (!send_all(netd_fd, buf, static_cast<size_t>(n))) return;
+                LOG_DEBUG("[relay] client->netd %zd bytes", n);
+                if (!send_all(netd_fd, buf, static_cast<size_t>(n))) {
+                    LOG_DEBUG("[relay] send to netd failed: %s", std::strerror(errno));
+                    return;
+                }
             } else if (n == 0) {
+                LOG_DEBUG("[relay] client EOF");
                 client_eof = true;
                 shutdown(netd_fd, SHUT_WR);
             } else if (errno != EINTR) {
+                LOG_DEBUG("[relay] client recv failed: %s", std::strerror(errno));
                 return;
             }
         }
@@ -162,11 +186,17 @@ void relay(int client_fd, int netd_fd) {
         if (fds[netd_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = recv(netd_fd, buf, sizeof(buf), 0);
             if (n > 0) {
-                if (!send_all(client_fd, buf, static_cast<size_t>(n))) return;
+                LOG_DEBUG("[relay] netd->client %zd bytes", n);
+                if (!send_all(client_fd, buf, static_cast<size_t>(n))) {
+                    LOG_DEBUG("[relay] send to client failed: %s", std::strerror(errno));
+                    return;
+                }
             } else if (n == 0) {
+                LOG_DEBUG("[relay] netd EOF");
                 shutdown(client_fd, SHUT_WR);
                 return;
             } else if (errno != EINTR) {
+                LOG_DEBUG("[relay] netd recv failed: %s", std::strerror(errno));
                 return;
             }
         }
@@ -174,6 +204,7 @@ void relay(int client_fd, int netd_fd) {
 }
 
 void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
+    LOG_DEBUG("[netd] forwarding %zu bytes for client_fd=%d", raw_cmd.size(), client_fd);
     int netd_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (netd_fd < 0) {
         LOG_ERROR("[netd] socket failed: %s", std::strerror(errno));
@@ -196,6 +227,8 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
         trigger_rehijack();
         // Retry after re-hijack.
         if (!try_connect(paths::kRealSocket)) {
+            LOG_DEBUG("[netd] retry connect %s failed: %s",
+                      paths::kRealSocket, std::strerror(errno));
             struct stat st{};
             bool is_ours = (stat(paths::kProxySocket, &st) == 0 &&
                             st.st_ino == g_proxy_inode.load());
@@ -207,6 +240,8 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
                 return;
             }
         }
+    } else {
+        LOG_DEBUG("[netd] connected to %s (fd=%d)", paths::kRealSocket, netd_fd);
     }
 
     if (!send_all(netd_fd, raw_cmd.data(), raw_cmd.size())) {
@@ -220,8 +255,10 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
         close(netd_fd);
         return;
     }
+    LOG_DEBUG("[netd] sent command + NUL to fd=%d", netd_fd);
 
     relay(client_fd, netd_fd);
+    LOG_DEBUG("[relay] done client_fd=%d netd_fd=%d", client_fd, netd_fd);
     close(netd_fd);
 }
 
@@ -229,7 +266,11 @@ void forward_to_netd(int client_fd, const std::vector<uint8_t>& raw_cmd) {
 
 void handle_client(int client_fd, const RuleSet& rules) {
     std::vector<uint8_t> raw;
-    if (!read_cmd_line(client_fd, raw)) return;
+    if (!read_cmd_line(client_fd, raw)) {
+        LOG_DEBUG("[client] fd=%d no command, closing", client_fd);
+        return;
+    }
+    LOG_DEBUG("[client] fd=%d command len=%zu", client_fd, raw.size());
 
     std::string_view cmd(raw.empty() ? "" : reinterpret_cast<const char*>(raw.data()), raw.size());
     std::vector<std::string_view> tokens = split_whitespace(cmd);
@@ -268,12 +309,21 @@ void handle_client(int client_fd, const RuleSet& rules) {
         }
     }
 
+    LOG_DEBUG("[client] fd=%d cmd=%.*s tokens=%zu host=%s parsed=%d resnsend=%d",
+              client_fd, static_cast<int>(cmd_name.size()), cmd_name.data(),
+              tokens.size(), has_host ? hostname.c_str() : "-", has_host ? 1 : 0,
+              is_resnsend ? 1 : 0);
+
     if (has_host && rules.is_blocked(hostname)) {
         std::vector<uint8_t> reply = is_resnsend
             ? dnsproto::build_raw_block_reply(raw_dns_query)
             : dnsproto::build_addrinfo_failed();
         if (send_all(client_fd, reply)) {
             LOG_DEBUG("[BLOCKED] %s (%.*s)", hostname.c_str(), (int)cmd_name.size(), cmd_name.data());
+            LOG_DEBUG("[client] fd=%d sent blocked reply %zu bytes", client_fd, reply.size());
+        } else {
+            LOG_DEBUG("[client] fd=%d send blocked reply failed: %s",
+                      client_fd, std::strerror(errno));
         }
         return;
     }

@@ -216,8 +216,10 @@ static void collect_rule_files(const std::string& path_str, std::set<std::string
 }
 
 std::shared_ptr<const RuleSet> load_rules(const std::string& path_spec) {
+    LOG_DEBUG("[rules] loading from %s", path_spec.c_str());
     std::set<std::string> files;
     collect_rule_files(path_spec, files);
+    LOG_DEBUG("[rules] found %zu rule file(s)", files.size());
 
     if (files.empty()) {
         LOG_WARN("[rules] no rule files found for %s, using empty rule set",
@@ -291,6 +293,7 @@ void start_rules_watcher(const std::string& path_spec, RuleStore* store) {
         if (inotify_add_watch(ifd, dir.c_str(), mask) < 0) {
             LOG_WARN("[rules] failed to watch %s: %s", dir.c_str(), std::strerror(errno));
         } else {
+            LOG_DEBUG("[rules] watching %s", dir.c_str());
             ++watched;
         }
     }
@@ -309,6 +312,7 @@ void start_rules_watcher(const std::string& path_spec, RuleStore* store) {
                 LOG_ERROR("[rules] inotify read failed: %s", std::strerror(errno));
                 break;
             }
+            LOG_DEBUG("[rules] inotify event (%zd bytes), reloading after debounce", n);
             // Debounce: editors and downloads often write in several chunks.
             usleep(200 * 1000);
             struct pollfd pfd { ifd, POLLIN, 0 };
