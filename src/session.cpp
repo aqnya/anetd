@@ -24,7 +24,9 @@ extern void trigger_rehijack();
 namespace {
 
 constexpr size_t kMaxCmdLine = 8192;
-constexpr int kRelayIdleTimeoutMs = 30000;
+constexpr int kReadCmdTimeoutMs = 5000;
+// Long enough for slow multi-server DNS lookups; bounds leaked workers.
+constexpr int kRelayIdleTimeoutMs = 120000;
 
 bool send_all(int fd, const uint8_t* data, size_t len) {
     size_t sent = 0;
@@ -50,6 +52,12 @@ bool read_cmd_line(int fd, std::vector<uint8_t>& raw) {
     raw.reserve(128);
     char buf[512];
     while (raw.size() < kMaxCmdLine) {
+        struct pollfd pfd { fd, POLLIN, 0 };
+        int pr;
+        do {
+            pr = poll(&pfd, 1, kReadCmdTimeoutMs);
+        } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) return false;  // timeout or poll error
         size_t want = std::min(sizeof(buf), kMaxCmdLine - raw.size());
         ssize_t n = recv(fd, buf, want, 0);
         if (n == 0) return !raw.empty();  // EOF

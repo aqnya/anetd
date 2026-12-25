@@ -18,15 +18,18 @@
 #include <sys/xattr.h>
 #include <condition_variable>
 #include <mutex>
+#include <poll.h>
 #include <queue>
 #include <thread>
 #include <unistd.h>
 
 std::atomic<ino_t> g_proxy_inode{0};
+std::atomic<int> g_wake_write_fd{-1};
 
 namespace {
 
 constexpr int kAidInet = 3003;
+constexpr int kWorkerCount = 16;
 
 // Async-signal-safe copies used by the cleanup handler.
 const char kProxySocketC[] = "/dev/socket/dnsproxyd";
@@ -230,10 +233,21 @@ int hijack_socket() {
         return -1;
     }
 
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
     struct stat st{};
     if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
     LOG_INFO("listening on %s -> %s", paths::kProxySocket, paths::kRealSocket);
     return fd;
+}
+
+void wake_accept_loop() {
+    int fd = g_wake_write_fd.load();
+    if (fd < 0) return;
+    const char b = 1;
+    ssize_t ignored = write(fd, &b, 1);
+    (void)ignored;
 }
 
 }  // namespace
@@ -265,6 +279,7 @@ void trigger_rehijack() {
     } else {
         LOG_ERROR("[rehijack] failed");
     }
+    wake_accept_loop();
 }
 
 int main(int argc, char** argv) {
@@ -345,14 +360,65 @@ int main(int argc, char** argv) {
         }
     };
     std::vector<std::thread> workers;
-    for (int i = 0; i < 4; ++i) workers.emplace_back(worker);
+    for (int i = 0; i < kWorkerCount; ++i) workers.emplace_back(worker);
+
+    int wake_fds[2] = {-1, -1};
+    if (pipe2(wake_fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        LOG_WARN("wake pipe failed: %s", std::strerror(errno));
+        wake_fds[0] = wake_fds[1] = -1;
+    } else {
+        g_wake_write_fd.store(wake_fds[1]);
+    }
+
+    auto drain_wake = [&]() {
+        char buf[64];
+        while (read(wake_fds[0], buf, sizeof(buf)) > 0) {}
+    };
 
     for (;;) {
         int lfd = g_listen_fd.load();
-        if (lfd < 0) { sleep(1); continue; }
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int lfd_idx = -1;
+        if (lfd >= 0) {
+            lfd_idx = static_cast<int>(nfds);
+            pfds[nfds++] = {lfd, POLLIN, 0};
+        }
+        int wake_idx = -1;
+        if (wake_fds[0] >= 0) {
+            wake_idx = static_cast<int>(nfds);
+            pfds[nfds++] = {wake_fds[0], POLLIN, 0};
+        }
+
+        // poll() may keep waiting on an fd closed by rehijack, so wake it via
+        // the pipe whenever the listener changes.
+        int pr = poll(pfds, nfds, lfd >= 0 ? -1 : 1000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            LOG_ERROR("poll failed: %s", std::strerror(errno));
+            usleep(10 * 1000);
+            continue;
+        }
+        if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
+            drain_wake();
+            continue;
+        }
+        if (lfd_idx < 0 || pr == 0) continue;
+        if (!(pfds[lfd_idx].revents & POLLIN)) {
+            if (pfds[lfd_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                usleep(10 * 1000);  // stale listener; reload on next loop
+            }
+            continue;
+        }
+
         int client_fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
         if (client_fd < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK ||
+                errno == ECONNABORTED) {
+                continue;  // listener swapped; reload g_listen_fd
+            }
             LOG_ERROR("accept failed: %s", std::strerror(errno));
             usleep(10 * 1000);
             continue;
