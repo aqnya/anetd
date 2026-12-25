@@ -15,6 +15,7 @@
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <condition_variable>
@@ -32,6 +33,21 @@ namespace {
 constexpr int kAidInet = 3003;
 constexpr int kWorkerCount = 4;
 constexpr const char* kSocketDir = "/dev/socket";
+
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+#ifndef SYS_renameat2
+#if defined(__aarch64__)
+#define SYS_renameat2 276
+#elif defined(__arm__)
+#define SYS_renameat2 382
+#elif defined(__x86_64__)
+#define SYS_renameat2 316
+#elif defined(__i386__)
+#define SYS_renameat2 353
+#endif
+#endif
 
 // Async-signal-safe copies used by the cleanup handler.
 const char kProxySocketC[] = "/dev/socket/dnsproxyd";
@@ -80,17 +96,6 @@ bool mkdir_p(const std::string& path, mode_t mode) {
         i = slash + 1;
     }
     return true;
-}
-
-void restore_original_socket() {
-    if (g_socket_renamed) {
-        unlink(paths::kProxySocket);
-        if (rename(paths::kRealSocket, paths::kProxySocket) == 0) {
-            g_socket_renamed = 0;
-        } else {
-            LOG_ERROR("failed to restore %s: %s", paths::kProxySocket, std::strerror(errno));
-        }
-    }
 }
 
 void daemonize() {
@@ -181,84 +186,6 @@ bool wait_for_proxy_socket() {
     }
 }
 
-// Returns the listening socket fd, or -1 on failure.
-int hijack_socket() {
-    if (!wait_for_proxy_socket()) return -1;
-
-    if (access(paths::kRealSocket, F_OK) == 0) {
-        // Previous instance crashed while holding the renamed real socket.
-        // The lock guarantees no live instance exists, so any proxy path is stale.
-        unlink(paths::kProxySocket);
-        LOG_INFO("using existing %s", paths::kRealSocket);
-        LOG_DEBUG("[hijack] unlinked stale proxy path %s", paths::kProxySocket);
-    } else {
-        if (rename(paths::kProxySocket, paths::kRealSocket) != 0) {
-            LOG_ERROR("failed to rename %s -> %s: %s", paths::kProxySocket,
-                      paths::kRealSocket, std::strerror(errno));
-            return -1;
-        }
-        LOG_DEBUG("[hijack] renamed %s -> %s", paths::kProxySocket, paths::kRealSocket);
-    }
-    // The original netd socket now lives at kRealSocket; always restore it on exit.
-    g_socket_renamed = 1;
-
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        LOG_ERROR("socket failed: %s", std::strerror(errno));
-        restore_original_socket();
-        return -1;
-    }
-
-    struct sockaddr_un addr {};
-    addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, paths::kProxySocket, sizeof(addr.sun_path) - 1);
-    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        LOG_ERROR("bind %s failed: %s", paths::kProxySocket, std::strerror(errno));
-        close(fd);
-        restore_original_socket();
-        return -1;
-    }
-
-    if (chown(paths::kProxySocket, 0, kAidInet) != 0) {
-        LOG_WARN("chown %s failed: %s", paths::kProxySocket, std::strerror(errno));
-    }
-    if (chmod(paths::kProxySocket, 0660) != 0) {
-        LOG_WARN("chmod %s failed: %s", paths::kProxySocket, std::strerror(errno));
-    }
-    const char* secontext = "u:object_r:dnsproxyd_socket:s0";
-    if (setxattr(paths::kProxySocket, "security.selinux", secontext,
-                 std::strlen(secontext), 0) != 0) {
-        LOG_WARN("setxattr security.selinux failed: %s", std::strerror(errno));
-    } else {
-        LOG_DEBUG("[hijack] set selinux context %s on %s", secontext, paths::kProxySocket);
-    }
-
-    if (listen(fd, 128) != 0) {
-        LOG_ERROR("listen failed: %s", std::strerror(errno));
-        close(fd);
-        unlink(paths::kProxySocket);
-        restore_original_socket();
-        return -1;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    struct stat st{};
-    if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
-    LOG_INFO("listening on %s -> %s", paths::kProxySocket, paths::kRealSocket);
-    LOG_DEBUG("[hijack] listen fd=%d inode=%llu", fd, static_cast<unsigned long long>(st.st_ino));
-    return fd;
-}
-
-void wake_accept_loop() {
-    int fd = g_wake_write_fd.load();
-    if (fd < 0) return;
-    const char b = 1;
-    ssize_t ignored = write(fd, &b, 1);
-    (void)ignored;
-}
-
 bool socket_alive(const char* path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
@@ -268,6 +195,152 @@ bool socket_alive(const char* path) {
     bool ok = (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
     close(fd);
     return ok;
+}
+
+std::string temp_socket_path() {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "/dev/socket/dnsproxyd.anetd.%d", static_cast<int>(getpid()));
+    return buf;
+}
+
+// Binds, labels and listens on a fresh path (always our unique temp path).
+bool create_listener(const std::string& path, int& out_fd, ino_t& out_ino) {
+    unlink(path.c_str());
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        LOG_ERROR("socket failed: %s", std::strerror(errno));
+        return false;
+    }
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        LOG_ERROR("bind %s failed: %s", path.c_str(), std::strerror(errno));
+        close(fd);
+        return false;
+    }
+
+    if (chown(path.c_str(), 0, kAidInet) != 0) {
+        LOG_WARN("chown %s failed: %s", path.c_str(), std::strerror(errno));
+    }
+    if (chmod(path.c_str(), 0660) != 0) {
+        LOG_WARN("chmod %s failed: %s", path.c_str(), std::strerror(errno));
+    }
+    const char* secontext = "u:object_r:dnsproxyd_socket:s0";
+    if (setxattr(path.c_str(), "security.selinux", secontext,
+                 std::strlen(secontext), 0) != 0) {
+        LOG_WARN("setxattr security.selinux failed: %s", std::strerror(errno));
+    } else {
+        LOG_DEBUG("[hijack] set selinux context %s on %s", secontext, path.c_str());
+    }
+
+    if (listen(fd, 128) != 0) {
+        LOG_ERROR("listen %s failed: %s", path.c_str(), std::strerror(errno));
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
+        LOG_ERROR("stat %s failed: %s", path.c_str(), std::strerror(errno));
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+    LOG_DEBUG("[hijack] temp listener %s fd=%d inode=%llu", path.c_str(), fd,
+              static_cast<unsigned long long>(st.st_ino));
+    out_fd = fd;
+    out_ino = st.st_ino;
+    return true;
+}
+
+bool rename_exchange(const std::string& a, const std::string& b) {
+#ifdef SYS_renameat2
+    return syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(),
+                   RENAME_EXCHANGE) == 0;
+#else
+    errno = ENOSYS;
+    return false;
+#endif
+}
+
+// Atomically replaces kProxySocket with a fresh listener. If a live foreign
+// (netd) socket is at kProxySocket, it is moved to kRealSocket in the same
+// swap so clients never observe a missing proxy path.
+int install_proxy_listener(ino_t& out_ino) {
+    std::string tmp = temp_socket_path();
+    int new_fd = -1;
+    ino_t new_ino = 0;
+    if (!create_listener(tmp, new_fd, new_ino)) return -1;
+
+    bool proxy_alive = socket_alive(paths::kProxySocket);
+    LOG_DEBUG("[hijack] install: foreign proxy alive=%d", proxy_alive ? 1 : 0);
+
+    if (proxy_alive) {
+        if (!rename_exchange(tmp, paths::kProxySocket)) {
+            LOG_ERROR("[hijack] renameat2 exchange %s <-> %s failed: %s",
+                      tmp.c_str(), paths::kProxySocket, std::strerror(errno));
+            close(new_fd);
+            unlink(tmp.c_str());
+            return -1;
+        }
+        // tmp now points to the live netd socket; move it upstream.
+        if (rename(tmp.c_str(), paths::kRealSocket) == 0) {
+            LOG_DEBUG("[hijack] exchanged listener and moved %s -> %s",
+                      paths::kProxySocket, paths::kRealSocket);
+            out_ino = new_ino;
+            return new_fd;
+        }
+        LOG_ERROR("[hijack] move upstream failed: %s", std::strerror(errno));
+        rename_exchange(tmp, paths::kProxySocket);  // rollback
+        close(new_fd);
+        unlink(tmp.c_str());
+        return -1;
+    }
+
+    // No live netd socket at the proxy path: keep a live existing upstream,
+    // drop a stale/dead real path, and atomically replace the proxy path.
+    if (access(paths::kRealSocket, F_OK) == 0 && !socket_alive(paths::kRealSocket)) {
+        unlink(paths::kRealSocket);
+        LOG_DEBUG("[hijack] removed stale upstream path %s", paths::kRealSocket);
+    }
+    if (rename(tmp.c_str(), paths::kProxySocket) != 0) {
+        LOG_ERROR("[hijack] rename %s -> %s failed: %s", tmp.c_str(),
+                  paths::kProxySocket, std::strerror(errno));
+        close(new_fd);
+        unlink(tmp.c_str());
+        return -1;
+    }
+    LOG_DEBUG("[hijack] installed listener at %s", paths::kProxySocket);
+    out_ino = new_ino;
+    return new_fd;
+}
+
+// Returns the listening socket fd, or -1 on failure.
+int hijack_socket() {
+    if (!wait_for_proxy_socket()) return -1;
+    ino_t new_ino = 0;
+    int fd = install_proxy_listener(new_ino);
+    if (fd < 0) return -1;
+    g_proxy_inode.store(new_ino);
+    g_socket_renamed = 1;
+    LOG_INFO("listening on %s -> %s", paths::kProxySocket, paths::kRealSocket);
+    LOG_DEBUG("[hijack] listen fd=%d inode=%llu", fd,
+              static_cast<unsigned long long>(new_ino));
+    return fd;
+}
+
+void wake_accept_loop() {
+    int fd = g_wake_write_fd.load();
+    if (fd < 0) return;
+    const char b = 1;
+    ssize_t ignored = write(fd, &b, 1);
+    (void)ignored;
 }
 
 bool proxy_path_is_ours() {
@@ -297,44 +370,18 @@ void trigger_rehijack() {
     }
 
     LOG_WARN("[rehijack] proxy socket changed, re-hijacking");
-    int old = g_listen_fd.exchange(-1);
-    if (old >= 0) close(old);
-    LOG_DEBUG("[rehijack] closed old listen fd=%d", old);
-
-    bool foreign_alive = socket_alive(paths::kProxySocket);
-    LOG_DEBUG("[rehijack] foreign proxy socket alive=%d", foreign_alive ? 1 : 0);
-    if (foreign_alive) {
-        // A fresh netd socket appeared at the proxy path: move it upstream.
-        if (rename(paths::kProxySocket, paths::kRealSocket) == 0) {
-            upstream_ok = true;
-            LOG_DEBUG("[rehijack] moved new netd socket %s -> %s",
-                      paths::kProxySocket, paths::kRealSocket);
-        } else {
-            LOG_WARN("[rehijack] rename new netd socket failed: %s", std::strerror(errno));
-        }
-    } else {
-        struct stat st{};
-        if (stat(paths::kProxySocket, &st) == 0) {
-            unlink(paths::kProxySocket);
-            LOG_DEBUG("[rehijack] removed stale proxy path %s", paths::kProxySocket);
-        }
-    }
-    if (!upstream_ok) {
-        unlink(paths::kRealSocket);
-        LOG_DEBUG("[rehijack] removed stale upstream path %s", paths::kRealSocket);
-    }
-
-    int fd = hijack_socket();
+    ino_t new_ino = 0;
+    int fd = install_proxy_listener(new_ino);
     if (fd >= 0) {
-        g_listen_fd.store(fd);
-        struct stat st{};
-        if (fstat(fd, &st) == 0) g_proxy_inode.store(st.st_ino);
-        LOG_DEBUG("[rehijack] new listen fd=%d inode=%llu",
-                  fd, static_cast<unsigned long long>(st.st_ino));
+        int old = g_listen_fd.exchange(fd);
+        if (old >= 0) close(old);
+        g_proxy_inode.store(new_ino);
+        LOG_DEBUG("[rehijack] new listen fd=%d inode=%llu old fd=%d",
+                  fd, static_cast<unsigned long long>(new_ino), old);
+        wake_accept_loop();
     } else {
         LOG_ERROR("[rehijack] failed");
     }
-    wake_accept_loop();
 }
 
 static void start_socket_watcher() {
