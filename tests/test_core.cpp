@@ -35,31 +35,26 @@ static std::vector<uint8_t> make_query(const std::string& host, uint16_t qtype =
 
 static void test_rule_parsing() {
     using dnsproto::base64_decode;
-    assert(extract_domain_from_rule("||example.com^") == "example.com");
-    assert(extract_domain_from_rule("||ads.example.com^") == "ads.example.com");
-    assert(extract_domain_from_rule("||example.com.^") == "example.com");
-    assert(extract_domain_from_rule("||example.com^$domain=~foo.com") == "example.com");
-    assert(extract_domain_from_rule("||*.wildcard.domain.xyz^") == "wildcard.domain.xyz");
-    assert(extract_domain_from_rule("||*two-gun.pages.dev^") == "two-gun.pages.dev");
-    assert(extract_domain_from_rule("||EXAmple.COM^") == "example.com");
-    assert(!extract_domain_from_rule("##.banner").has_value());
-    assert(!extract_domain_from_rule("$generichide").has_value());
-    assert(!extract_domain_from_rule("||example.com/path/to/ad").has_value());
-    assert(!extract_domain_from_rule("||*^").has_value());
-
     RuleSet empty;
     assert(!empty.is_blocked("example.com"));
 
     RuleSet rs = RuleSet::from_lines({
-        "[Adblock Plus 2.0]",
-        "! comment",
-        "||evil.com^",
-        "||doubleclick.net^",
-        "@@||good.evil.com^",
-        "||*.wildcard.xyz^",
-        "@@||allow.example.com^",
-        "||allow.example.com^",
+        "# custom rules",
+        "evil.com",
+        "doubleclick.net",
+        "wildcard.xyz",
+        "allow.example.com",
+        "!good.evil.com",
+        "!allow.example.com",
+        "EXAmple.COM.",
+        "  spaced.example.com  ",
+        "! foo.bar",
         "##.cosmetic",
+        "||adblock-style.com^",
+        "@@||old-allow.com^",
+        "bad/domain.com",
+        "$option",
+        ".leading.dot",
     });
     assert(rs.is_blocked("evil.com"));
     assert(rs.is_blocked("EVIL.com"));
@@ -67,26 +62,22 @@ static void test_rule_parsing() {
     assert(!rs.is_blocked("good.evil.com"));
     assert(!rs.is_blocked("x.good.evil.com"));
     assert(rs.is_blocked("stats.doubleclick.net"));
-    assert(!rs.is_blocked("notevil.com"));
     assert(rs.is_blocked("sub.wildcard.xyz"));
+    assert(rs.is_blocked("example.com"));
+    assert(rs.is_blocked("spaced.example.com"));
     assert(!rs.is_blocked("allow.example.com"));
-    assert(rs.is_blocked("anything.else") == false);
+    assert(!rs.is_blocked("notevil.com"));
+    assert(!rs.is_blocked("foo.bar"));
+    assert(!rs.is_blocked("anything.else"));
+    assert(!rs.is_blocked("adblock-style.com"));
+    assert(!rs.is_blocked("old-allow.com"));
+    assert(rs.block_count() == 5);
+    assert(rs.allow_count() == 3);
 
-    RuleSet override_rs = RuleSet::from_lines({"||evil.com^", "@@||evil.com^"});
+    RuleSet override_rs = RuleSet::from_lines({"evil.com", "!evil.com"});
     assert(!override_rs.is_blocked("evil.com"));
     assert(!override_rs.is_blocked("ads.evil.com"));
     assert(override_rs.block_count() == 0);
-
-    // Scoped exceptions ($domain=..., $image, ...) cannot be evaluated at the
-    // DNS layer and must not turn into global allow rules.
-    RuleSet scoped = RuleSet::from_lines({
-        "||ad.com^",
-        "@@||ad.com^$domain=site.com",
-        "@@||ad.com^$image,domain=site.com",
-    });
-    assert(scoped.is_blocked("ad.com"));
-    assert(scoped.is_blocked("x.ad.com"));
-    assert(scoped.allow_count() == 0);
 
     auto decoded = base64_decode("aGVsbG8=");
     assert(decoded.has_value());

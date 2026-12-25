@@ -87,13 +87,14 @@ cat /data/adb/anetd/log/anetd.log
 
 ## Rule format
 
-Only the DNS-layer subset of Adblock is supported, one rule per line; empty lines, `!` comments, `[` header lines, and cosmetic filter rules are ignored:
+ANetD uses a compact custom domain-list format optimized for fast matching; Adblock syntax (`||`, `@@`, `^`, `$options`, wildcards) is no longer supported. One rule per line; blank lines and lines starting with `#` are ignored:
 
 | Example | Meaning |
 | --- | --- |
-| `||example.com^` | Block `example.com` and all its subdomains |
-| `@@||good.example.com^` | Allow (takes precedence over blocking) |
-| `||*.wildcard.domain^` | Normalize the leading `*`, then match by domain suffix |
+| `example.com` | Block `example.com` and all its subdomains |
+| `!good.example.com` | Allow `good.example.com` and its subdomains (takes precedence) |
+
+Domains are case-insensitive and trailing dots are ignored. Invalid lines are skipped. Matching uses an in-memory hash index over the block/allow suffix tables.
 
 Modified files under `/data/adb/anetd/rules` are hot-reloaded automatically; the log prints the new block/allow rule counts.
 
@@ -101,7 +102,7 @@ Modified files under `/data/adb/anetd/rules` are hot-reloaded automatically; the
 
 - Only intercepts traffic that passes through `dnsproxyd` (and the DNS it forwards); apps using DoH/DoT (443/853) themselves or direct network requests bypass this module and cannot be blocked at the DNS layer.
 - Requires root (Magisk/KernelSU/NekoSU, etc.) and an available `/dev/socket/dnsproxyd`.
-- If netd itself is restarted by the system and recreates `dnsproxyd` while the daemon is running, the proxy will not automatically re-hijack it; restart the daemon (currently the module takes effect after a reboot).
+- If netd itself is restarted by the system and recreates `dnsproxyd`, the proxy re-hijacks it via the socket-path watcher and atomic `renameat2` exchange.
 - Rule files are parsed once at startup/hot reload; very large rule sets (hundreds of thousands of lines) increase startup time and memory usage.
 
 ## License

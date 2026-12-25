@@ -3,4 +3,4 @@ name=ANetD
 version=v0.1.0
 versionCode=1
 author=aqnya
-description=DNS ad-block proxy daemon written in C++17. Hijacks the Android dnsproxyd Unix socket, answers matching Adblock rules with NXDOMAIN, forwards the rest to netd, and hot-reloads rules via inotify.
+description=DNS ad-block proxy daemon written in C++17. Hijacks the Android dnsproxyd Unix socket, answers matching custom domain rules with NXDOMAIN, forwards the rest to netd, and hot-reloads rules via inotify.

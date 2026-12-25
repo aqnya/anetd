@@ -18,13 +18,6 @@
 
 namespace fs = std::filesystem;
 
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return s;
-}
-
 static std::string trim(const std::string& s) {
     size_t begin = 0;
     while (begin < s.size() && std::isspace(static_cast<unsigned char>(s[begin]))) ++begin;
@@ -33,60 +26,49 @@ static std::string trim(const std::string& s) {
     return s.substr(begin, end - begin);
 }
 
-std::string normalize_hostname(std::string_view hostname) {
-    size_t begin = 0;
-    while (begin < hostname.size() && std::isspace(static_cast<unsigned char>(hostname[begin]))) ++begin;
-    size_t end = hostname.size();
-    while (end > begin && std::isspace(static_cast<unsigned char>(hostname[end - 1]))) --end;
-    while (end > begin && hostname[end - 1] == '.') --end;
-    std::string h;
-    h.reserve(end - begin);
-    for (size_t i = begin; i < end; ++i) {
-        char c = hostname[i];
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        h.push_back(c);
+static uint64_t hash_domain(std::string_view s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
     }
     return h;
 }
 
-std::optional<std::string> extract_domain_from_rule(const std::string& rule) {
-    if (rule.rfind("||", 0) != 0) return std::nullopt;
-    std::string body = rule.substr(2);
-
-    std::string domain_part;
-    size_t caret = body.find('^');
-    if (caret != std::string::npos) {
-        domain_part = body.substr(0, caret);
-    } else {
-        if (!body.empty() && body[0] == '$') return std::nullopt;
-        if (body.find('#') != std::string::npos) return std::nullopt;
-        size_t dollar = body.find('$');
-        domain_part = body.substr(0, dollar);
+void DomainHashIndex::build(const std::vector<std::string>& domains) {
+    slots.clear();
+    mask = 0;
+    if (domains.empty()) return;
+    size_t cap = 1;
+    while (cap < domains.size() * 2) cap <<= 1;
+    slots.assign(cap, 0);
+    mask = cap - 1;
+    for (uint32_t i = 0; i < domains.size(); ++i) {
+        size_t pos = static_cast<size_t>(hash_domain(domains[i])) & mask;
+        while (slots[pos] != 0) pos = (pos + 1) & mask;
+        slots[pos] = i + 1;
     }
-
-    if (domain_part.empty() || domain_part[0] == '$') return std::nullopt;
-    if (domain_part.find('/') != std::string::npos ||
-        domain_part.find('#') != std::string::npos) {
-        return std::nullopt;
-    }
-
-    size_t first_non_star = domain_part.find_first_not_of('*');
-    if (first_non_star == std::string::npos) return std::nullopt;
-    std::string domain = domain_part.substr(first_non_star);
-    if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
-    while (!domain.empty() && domain.back() == '.') domain.pop_back();
-    domain = to_lower_ascii(domain);
-    if (domain.empty() || domain == "*") return std::nullopt;
-    return domain;
 }
 
-static bool contains_suffix(const std::vector<std::string>& rules, std::string_view host) {
+bool DomainHashIndex::contains(const std::vector<std::string>& domains,
+                               std::string_view domain) const {
+    if (slots.empty()) return false;
+    size_t pos = static_cast<size_t>(hash_domain(domain)) & mask;
+    for (;;) {
+        uint32_t slot = slots[pos];
+        if (slot == 0) return false;
+        if (std::string_view(domains[slot - 1]) == domain) return true;
+        pos = (pos + 1) & mask;
+    }
+}
+
+static bool contains_suffix(const std::vector<std::string>& rules,
+                            const DomainHashIndex& index,
+                            std::string_view host) {
     size_t start = 0;
     while (start < host.size()) {
         std::string_view suffix(host.data() + start, host.size() - start);
-        auto it = std::lower_bound(rules.begin(), rules.end(), suffix,
-            [](std::string_view a, std::string_view b) { return a < b; });
-        if (it != rules.end() && std::string_view(*it) == suffix) return true;
+        if (index.contains(rules, suffix)) return true;
         size_t dot = host.find('.', start);
         if (dot == std::string_view::npos) break;
         start = dot + 1;
@@ -118,29 +100,50 @@ bool RuleSet::is_blocked(std::string_view hostname) const {
     std::string_view host(out, len);
 
     // Check block first: most queries are not blocked, so this avoids the allow scan.
-    if (!contains_suffix(block, host)) return false;
+    if (!contains_suffix(block, block_index, host)) return false;
     if (allow.empty()) return true;
-    return !contains_suffix(allow, host);
+    return !contains_suffix(allow, allow_index, host);
+}
+
+static std::optional<std::string> parse_custom_domain(std::string_view rule, bool& allow) {
+    size_t begin = 0;
+    while (begin < rule.size() && std::isspace(static_cast<unsigned char>(rule[begin]))) ++begin;
+    size_t end = rule.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(rule[end - 1]))) --end;
+    if (begin >= end || rule[begin] == '#') return std::nullopt;
+
+    allow = (rule[begin] == '!');
+    if (allow) {
+        ++begin;
+        while (begin < end && std::isspace(static_cast<unsigned char>(rule[begin]))) ++begin;
+    }
+    while (end > begin && rule[end - 1] == '.') --end;
+    if (begin >= end) return std::nullopt;
+
+    std::string domain;
+    domain.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+        char c = rule[i];
+        if (c >= 'A' && c <= 'Z') {
+            domain.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '-' || c == '_' || c == '.') {
+            domain.push_back(c);
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (domain.empty() || domain.front() == '.') return std::nullopt;
+    return domain;
 }
 
 RuleSet RuleSet::from_lines(const std::vector<std::string>& lines) {
     RuleSet rs;
-    for (const std::string& original : lines) {
-        std::string line = trim(original);
-        if (line.empty() || line[0] == '!' || line[0] == '[') continue;
-
-        bool exception = false;
-        if (line.rfind("@@", 0) == 0) {
-            exception = true;
-            line = line.substr(2);
-            // Exception rules with $options (e.g. @@||ad.com^$domain=site.com)
-            // are scoped to page contexts that a DNS proxy cannot see. Treating
-            // them as global allow rules would whitelist the ad domain outright.
-            if (line.find('$') != std::string::npos) continue;
-        }
-        auto domain = extract_domain_from_rule(line);
+    for (const std::string& line : lines) {
+        bool allow = false;
+        auto domain = parse_custom_domain(line, allow);
         if (!domain) continue;
-        if (exception) {
+        if (allow) {
             rs.allow.push_back(std::move(*domain));
         } else {
             rs.block.push_back(std::move(*domain));
@@ -164,6 +167,8 @@ RuleSet RuleSet::from_lines(const std::vector<std::string>& lines) {
         }
         rs.block = std::move(filtered);
     }
+    rs.block_index.build(rs.block);
+    rs.allow_index.build(rs.allow);
     return rs;
 }
 
